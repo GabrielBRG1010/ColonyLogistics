@@ -1,0 +1,124 @@
+﻿To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.8/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+
+> Task :compileJava
+.\gradlew.bat : C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\Deliv
+eryManager.java:169: error: incompatible types: void cannot be converted to DeliveryManifest
+No linha:1 caractere:1
++ .\gradlew.bat compileJava --no-daemon 2>&1 | Out-File -FilePath "buil ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (C:\Users\Gabrie...eliveryManifest:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+        final DeliveryManifest reserved = transact(OP_CREATE_RESERVE, null, null, preparing,
+                                                  ^
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+199: error: incompatible types: void cannot be converted to DeliveryManifest
+        final DeliveryManifest claimed = transact(OP_CREATE_CLAIM, null, null, preparing,
+                                                 ^
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+205: error: incompatible types: invalid method reference
+                CargoLedger.Custody.CLAIMED_AT_DESTINATION, List.of(), NavigationBridge::stop);
+                                                                       ^
+    method stop in class NavigationBridge cannot be applied to given types
+      required: ICitizenData
+      found:    no arguments
+      reason: actual and formal argument lists differ in length
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+248: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(originInv, stacks),
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+243: error: incompatible types: void cannot be converted to DeliveryManifest
+            return transact(OP_CANCEL_WITH_STASH, current, CargoLedger.Custody.WITH_COURIER, cancelled,
+                           ^
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+252: error: incompatible types: void cannot be converted to DeliveryManifest
+        return transact(OP_CANCEL_RELEASE, current, rec.custody(), cancelled,
+                       ^
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+342: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(originInv, stacks),
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+353: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(originInv, stacks),
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+412: error: cannot find symbol
+                                            stacks -> WarehouseInventory.insertOrFail(originInv, stacks),
+                                                                        ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+518: error: incompatible types: invalid method reference
+                rec.custody(), List.of(), NavigationBridge::stop);
+                                          ^
+    method stop in class NavigationBridge cannot be applied to given types
+      required: ICitizenData
+      found:    no arguments
+      reason: actual and formal argument lists differ in length
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+605: error: cannot find symbol
+        if (!arrived(m, courier, originPos, RoutePlan.legCount(RoutePlan.build(originPos, m.getWaypoints(), destPos)) 
+- 1,
+                                                                                                            ^
+  symbol:   variable destPos
+  location: class DeliveryManager
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+647: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(destInv, stacks),
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+669: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(destInv, stacks)));
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+688: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(originInv, stacks),
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+715: error: cannot find symbol
+                                stacks -> WarehouseInventory.insertOrFail(originInv, stacks)));
+                                                            ^
+  symbol:   method insertOrFail(WarehouseInventory,List<ItemStack>)
+  location: class WarehouseInventory
+C:\Users\Gabriel\Documents\ColonyLogistics\src\main\java\com\pontozerus\colonylogistics\logistics\DeliveryManager.java:
+710: error: incompatible types: void cannot be converted to DeliveryManifest
+        return transact(OP_DISPATCH_TO_COURIER, reserved, CargoLedger.Custody.HELD_AT_ORIGIN, after,
+                       ^
+Note: Some messages have been simplified; recompile with -Xdiags:verbose to get full output
+16 errors
+
+> Task :compileJava FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler error output for details.
+
+* Try:
+> Run with --info option to get more log output.
+> Run with --scan to get full insights.
+
+Deprecated Gradle features were used in this build, making it incompatible with Gradle 9.0.
+
+You can use '--warning-mode all' to show the individual deprecation warnings and determine if they come from your own scripts or plugins.
+
+For more on this, please refer to https://docs.gradle.org/8.8/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
+
+BUILD FAILED in 16s
+1 actionable task: 1 executed
