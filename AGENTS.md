@@ -45,3 +45,10 @@
 1. Ler este `AGENTS.md`.
 2. Confirmar a fase atual e o contrato aprovado em `API_CONTRACT.md`.
 3. Rodar `.\gradlew build` ao final da fatia e registrar erros resolvidos em `LESSONS.md`.
+
+## Git / GitHub — obrigatório após toda alteração (pedido explícito do usuário)
+- Remote oficial: `https://github.com/GabrielBRG1010/ColonyLogistics` (`origin`, branch `main`).
+- **Sempre que fizer qualquer alteração no mod** (código Java, recursos/XML/lang, `build.gradle`, `gradle.properties`, `.gitignore` ou docs do projeto como `API_CONTRACT.md`/`LESSONS.md`), logo após validar (`.\gradlew build` / `clean build`), atualizar `LESSONS.md` se houve erro resolvido e instalar o JAR de teste se aplicável, **portar imediatamente para o Git**: `git add` dos arquivos pertinentes, `git commit -m "<resumo claro da mudança>"` e `git push origin main`.
+- Nunca commitar `.gradle/`, `build/`, `run/`, `logs/` nem `*.log` (garantido por `.gitignore`; conferir `git status` antes do commit). Não usar `git push --force` sem pedido explícito do usuário.
+- Antes de dar a tarefa por concluída, confirmar que o `push` terminou com sucesso e que `git status` não tem alterações pendentes da tarefa.
+- Ferramentas instaladas via winget: se `git` ou `gh` não estiverem no `PATH` da sessão PowerShell atual, usar `"C:\Program Files\Git\cmd\git.exe"` e `"C:\Program Files\GitHub CLI\gh.exe"` (ou acrescentá-los ao `$env:Path`).

@@ -1,0 +1,11 @@
+{
+  "com.pontozerus.colonylogistics.gui.tab": "Colony Logistics",
+  "com.pontozerus.colonylogistics.gui.target": "Target colony | item | amount",
+  "com.pontozerus.colonylogistics.gui.send": "Send",
+  "com.pontozerus.colonylogistics.gui.pickup": "Request",
+  "com.pontozerus.colonylogistics.gui.active": "In transit",
+  "com.pontozerus.colonylogistics.gui.active.empty": "No deliveries in transit",
+  "com.pontozerus.colonylogistics.gui.history": "History (sent / received)",
+  "com.pontozerus.colonylogistics.gui.history.empty": "No completed deliveries yet",
+  "com.pontozerus.colonylogistics.gui.refresh": "Refresh"
+}
