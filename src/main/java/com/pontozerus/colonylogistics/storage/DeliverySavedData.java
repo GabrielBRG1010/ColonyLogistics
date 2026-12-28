@@ -7,6 +7,7 @@ import com.pontozerus.colonylogistics.domain.DeliveryHistoryEntry;
 import com.pontozerus.colonylogistics.domain.DeliveryKind;
 import com.pontozerus.colonylogistics.domain.DeliveryManifest;
 import com.pontozerus.colonylogistics.domain.RoutePoint;
+import com.pontozerus.colonylogistics.domain.WriteAheadPolicy;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
@@ -26,7 +27,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -454,14 +454,16 @@ public final class DeliverySavedData extends SavedData
     {
         requireWriteAheadFor(after.getId());
         validateCommit(after, afterLedger);
-        // Publica e persiste o estado "depois" ANTES de remover o WA: se o processo cair
-        // nessa janela, o WA permanece no disco e a reconciliação no boot é idempotente.
+        final WriteAheadSpec spec = writeAhead;
         manifests.put(after.getId(), after);
         ledger.put(after.getId(), afterLedger);
-        applyEscrow(after.getId(), writeAhead.afterEscrow());
+        applyEscrow(after.getId(), spec.afterEscrow());
+        // Limpa o WA da memória ANTES de persistir o SavedData principal: se o processo cair entre
+        // flushMain() e a remoção do arquivo dedicado, o SavedData principal já contém o estado after
+        // e NÃO contém a tag writeAhead antiga (e se o arquivo dedicado sobrar, o boot reconcilia de forma idempotente).
+        writeAhead = null;
         setDirty();
         flushMain();
-        writeAhead = null;
         deleteDurableWriteAhead();
     }
 
@@ -472,27 +474,28 @@ public final class DeliverySavedData extends SavedData
         {
             throw new IllegalStateException("Nenhum write-ahead para rollback");
         }
-        final UUID id = writeAhead.manifestId();
-        if (writeAhead.before() != null)
+        final WriteAheadSpec spec = writeAhead;
+        final UUID id = spec.manifestId();
+        if (spec.before() != null)
         {
-            manifests.put(id, writeAhead.before());
+            manifests.put(id, spec.before());
         }
         else
         {
             manifests.remove(id);
         }
-        if (writeAhead.beforeLedger() != null)
+        if (spec.beforeLedger() != null)
         {
-            ledger.put(id, writeAhead.beforeLedger());
+            ledger.put(id, spec.beforeLedger());
         }
         else
         {
             ledger.remove(id);
         }
-        applyEscrow(id, writeAhead.beforeEscrow());
+        applyEscrow(id, spec.beforeEscrow());
+        writeAhead = null;
         setDirty();
         flushMain();
-        writeAhead = null;
         deleteDurableWriteAhead();
     }
 
@@ -553,129 +556,32 @@ public final class DeliverySavedData extends SavedData
                                         final java.util.function.Function<WriteAheadSpec, List<PhysicalCargo>> inFlightRecovery)
     {
         final List<String> issues = new ArrayList<>();
-        final Map<UUID, List<CargoEntry>> observed = new HashMap<>();
-        final Map<UUID, List<CargoEntry>> expected = new HashMap<>();
-
         for (final DeliveryManifest m : manifests.values())
         {
-            final List<PhysicalCargo> snapshots = physicalByManifest.getOrDefault(m.getId(), List.of());
-            final List<CargoEntry> seen = new ArrayList<>();
-            boolean reliable = true;
-            for (final PhysicalCargo s : snapshots)
-            {
-                if (!s.known())
-                {
-                    reliable = false;
-                    issues.add("Carga física desconhecida (chunk descarregado) para " + m.getId()
-                            + " em " + s.location());
-                }
-                else if (!s.dimension().equals(currentDimension))
-                {
-                    issues.add("Carga física de dimensão divergente para " + m.getId()
-                            + ": " + s.dimension() + " vs " + currentDimension);
-                }
-                else
-                {
-                    seen.addAll(s.cargo());
-                }
-            }
             final CargoLedger.LedgerRecord r = ledger.get(m.getId());
-            final RoutePoint originPos = posOf(snapshots, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE);
-            final RoutePoint destPos = posOf(snapshots, PhysicalCargo.CargoLocation.DEST_WAREHOUSE);
-            final List<PhysicalCargo> expectedSnapshots = expectedPhysical(m, r, originPos, destPos, currentDimension);
-            if (expectedSnapshots == null)
+            if (r == null)
             {
-                issues.add("Manifesto sem registro de ledger: " + m.getId());
-                continue;
+                continue; // CargoLedger.reconcileWithExpected reporta "sem registro de ledger" uma única vez
             }
-            final List<CargoEntry> expectedEntries = new ArrayList<>();
-            for (final PhysicalCargo e : expectedSnapshots)
+            // WITH_COURIER: a carga física real está no escrow durável do manifesto (nunca em InventoryCitizen).
+            // Conferência exata e independente de chunks carregados ou estoque compartilhado da Warehouse.
+            if (r.custody() == CargoLedger.Custody.WITH_COURIER
+                    && !CargoEntry.merge(escrow.getOrDefault(m.getId(), List.of()))
+                            .equals(CargoEntry.merge(m.getCargo())))
             {
-                expectedEntries.addAll(e.cargo());
-            }
-            expected.put(m.getId(), CargoEntry.merge(expectedEntries));
-            if (reliable)
-            {
-                observed.put(m.getId(), CargoEntry.merge(seen));
+                issues.add("Escrow divergente da custódia WITH_COURIER para " + m.getId());
             }
         }
-        issues.addAll(new CargoLedger().reconcileWithExpected(manifests.values(), ledger.values(), expected, observed));
+        // Checagens estruturais (manifesto sem ledger, ledger órfão, carga/custódia incompatíveis)
+        // sem acusar divergência física falsa por chunk descarregado ou custódia já liberada/entregue.
+        issues.addAll(new CargoLedger().reconcileWithExpected(manifests.values(), ledger.values(), Map.of(), Map.of()));
 
-        if (writeAhead != null)
+        resolveWriteAhead(physicalByManifest, inFlightRecovery, issues);
+
+        if (!pendingMutations.isEmpty())
         {
-            final UUID id = writeAhead.manifestId();
-            final List<PhysicalCargo> snapshots = physicalByManifest.getOrDefault(id, List.of());
-            final boolean anyUnknown = snapshots.stream().anyMatch(s -> !s.known());
-            final List<PhysicalCargo> beforeExpected = expectedPhysical(writeAhead.before(), writeAhead.beforeLedger(),
-                    writeAhead.originPos(), writeAhead.destPos(), currentDimension);
-            final List<PhysicalCargo> afterExpected = expectedPhysical(writeAhead.after(), writeAhead.afterLedger(),
-                    writeAhead.originPos(), writeAhead.destPos(), currentDimension);
-            // O escrow é durável no SavedData, mas pode estar defasado do WA se o crash
-            // ocorreu entre a mutação física e o commit. A decisão usa o escrow do WA.
-            final List<CargoEntry> combinedEscrow = new ArrayList<>(writeAhead.afterEscrow());
-            combinedEscrow.addAll(writeAhead.inFlight());
-            final List<CargoEntry> escrowAfter = CargoEntry.merge(combinedEscrow);
-            final List<PhysicalCargo> beforeSnapshots = withEscrow(snapshots, currentDimension, writeAhead.beforeEscrow());
-            final List<PhysicalCargo> afterSnapshots = withEscrow(snapshots, currentDimension, escrowAfter);
-            final boolean matchesBefore = !anyUnknown && beforeExpected != null && matches(beforeSnapshots, beforeExpected);
-            final boolean matchesAfter = !anyUnknown && afterExpected != null && matches(afterSnapshots, afterExpected);
-            if (matchesAfter && !matchesBefore)
-            {
-                LOGGER.warn("Write-ahead concluído por commit no boot: {} ({})", id, writeAhead.op());
-                commit(writeAhead.after(), writeAhead.afterLedger());
-                if (!writeAhead.inFlight().isEmpty())
-                {
-                    putEscrow(id, escrowAfter);
-                }
-            }
-            else if (matchesBefore && !matchesAfter)
-            {
-                LOGGER.warn("Write-ahead revertido por rollback no boot: {} ({})", id, writeAhead.op());
-                rollback();
-            }
-            else if (matchesBefore && matchesAfter)
-            {
-                issues.add("Write-ahead ambíguo (antes == depois) para " + id + ": requer intervenção");
-            }
-            else if (!writeAhead.inFlight().isEmpty() && inFlightRecovery != null && beforeExpected != null)
-            {
-                LOGGER.warn("Carga in-flight detectada no boot para {} ({}); creditando no escrow durável",
-                        id, writeAhead.op());
-                try
-                {
-                    final List<PhysicalCargo> afterRecovery = inFlightRecovery.apply(writeAhead);
-                    final List<PhysicalCargo> recoverySnapshots = withEscrow(afterRecovery, currentDimension, escrowAfter);
-                    if (matchesAfter && matches(recoverySnapshots, afterExpected))
-                    {
-                        LOGGER.warn("Write-ahead concluído após recuperação in-flight no boot: {} ({})", id, writeAhead.op());
-                        commit(writeAhead.after(), writeAhead.afterLedger());
-                        putEscrow(id, escrowAfter);
-                    }
-                    else if (beforeExpected != null && matches(withEscrow(afterRecovery, currentDimension, writeAhead.beforeEscrow()), beforeExpected))
-                    {
-                        LOGGER.warn("Write-ahead revertido após recuperação in-flight no boot: {} ({})", id, writeAhead.op());
-                        rollback();
-                    }
-                    else
-                    {
-                        issues.add("Recuperação in-flight não confirmada fisicamente para " + id + ": requer intervenção");
-                    }
-                }
-                catch (final RuntimeException e)
-                {
-                    LOGGER.error("Falha ao recuperar carga in-flight para {}", id, e);
-                    issues.add("Falha ao recuperar carga in-flight para " + id + ": " + e.getMessage());
-                }
-            }
-            else
-            {
-                issues.add("Write-ahead pendente sem correspondência física exata para " + id
-                        + " (op=" + writeAhead.op() + "): requer intervenção");
-            }
-        }
-        for (final PendingPhysicalMutation p : pendingMutations)
-        {
-            issues.add("Mutação física pendente não confirmada para " + p.manifestId() + " (" + p.op() + ")");
+            LOGGER.info("ColonyLogistics: {} mutação(ões) física(s) adiada(s) aguardando chunk carregado (serão concluídas no tick)",
+                    pendingMutations.size());
         }
         bootIssues = List.copyOf(issues);
         if (!bootIssues.isEmpty())
@@ -683,6 +589,141 @@ public final class DeliverySavedData extends SavedData
             LOGGER.error("Reconciliação de carga encontrou {} divergência(s): {}", bootIssues.size(), bootIssues);
         }
         return bootIssues;
+    }
+
+    /**
+     * Retenta a reconciliação do write-ahead durante o tick (retentativa periódica). Não trava
+     * o tick dos demais manifestos nem gera log em ERROR por tentativa. Retorna {@code true}
+     * quando não há mais write-ahead pendente.
+     */
+    public boolean reconcilePendingWriteAhead(
+            final Map<UUID, List<PhysicalCargo>> physicalByManifest,
+            final java.util.function.Function<WriteAheadSpec, List<PhysicalCargo>> inFlightRecovery)
+    {
+        if (writeAhead == null)
+        {
+            return true;
+        }
+        final UUID waId = writeAhead.manifestId();
+        final List<String> notes = new ArrayList<>();
+        final boolean resolved = resolveWriteAhead(physicalByManifest, inFlightRecovery, notes);
+        if (resolved)
+        {
+            bootIssues = bootIssues.stream()
+                    .filter(s -> !(s.startsWith("Write-ahead pendente") && s.contains(waId.toString())))
+                    .toList();
+        }
+        else if (!notes.isEmpty())
+        {
+            LOGGER.debug("ColonyLogistics: reconciliação ainda não concluiu write-ahead {}: {}", waId, notes);
+        }
+        return resolved;
+    }
+
+    private boolean resolveWriteAhead(
+            final Map<UUID, List<PhysicalCargo>> physicalByManifest,
+            final java.util.function.Function<WriteAheadSpec, List<PhysicalCargo>> inFlightRecovery,
+            final List<String> issues)
+    {
+        if (writeAhead == null)
+        {
+            return true;
+        }
+        final WriteAheadSpec spec = writeAhead;
+        final UUID id = spec.manifestId();
+        final List<PhysicalCargo> rawSnapshots = physicalByManifest.get(id);
+        final List<PhysicalCargo> snapshots = rawSnapshots == null ? List.of() : rawSnapshots;
+        final boolean anyUnknown = snapshots.isEmpty()
+                || snapshots.stream().anyMatch(s -> !s.known() || !s.dimension().equals(currentDimension));
+        final List<PhysicalCargo> beforeExpected = expectedPhysical(spec.before(), spec.beforeLedger(),
+                spec.originPos(), spec.destPos(), currentDimension);
+        final List<PhysicalCargo> afterExpected = expectedPhysical(spec.after(), spec.afterLedger(),
+                spec.originPos(), spec.destPos(), currentDimension);
+        // O escrow é durável no SavedData, mas pode estar defasado do WA se o crash
+        // ocorreu entre a mutação física e o commit. A decisão usa o escrow do WA.
+        final List<CargoEntry> combinedEscrow = new ArrayList<>(spec.afterEscrow());
+        combinedEscrow.addAll(spec.inFlight());
+        final List<CargoEntry> escrowAfter = CargoEntry.merge(combinedEscrow);
+        final List<PhysicalCargo> beforeSnapshots = withEscrow(snapshots, currentDimension, spec.beforeEscrow());
+        final List<PhysicalCargo> afterSnapshots = withEscrow(snapshots, currentDimension, escrowAfter);
+        final boolean matchesBefore = !anyUnknown && beforeExpected != null
+                && matches(beforeSnapshots, beforeExpected);
+        final boolean matchesAfter = !anyUnknown && afterExpected != null
+                && matches(afterSnapshots, afterExpected);
+
+        final DeliveryManifest persistedManifest = manifests.get(id);
+        final CargoLedger.LedgerRecord persistedLedger = ledger.get(id);
+        final List<CargoEntry> expectedPersistedEscrow = spec.inFlight().isEmpty() ? spec.afterEscrow() : escrowAfter;
+        final boolean alreadyCommitted = persistedManifest != null && persistedManifest.equals(spec.after())
+                && persistedLedger != null && persistedLedger.equals(spec.afterLedger())
+                && CargoEntry.merge(getEscrow(id)).equals(CargoEntry.merge(expectedPersistedEscrow));
+
+        final WriteAheadPolicy.Action decision = WriteAheadPolicy.decide(
+                spec.op(), spec.before(), spec.beforeLedger(), spec.after(), spec.afterLedger(),
+                spec.inFlight(), spec.beforeEscrow(), spec.afterEscrow(),
+                alreadyCommitted, anyUnknown, matchesBefore, matchesAfter,
+                inFlightRecovery != null && !spec.inFlight().isEmpty());
+
+        switch (decision)
+        {
+            case COMMIT -> {
+                LOGGER.warn("Write-ahead concluído por commit ({}): {} (alreadyCommitted={}, anyUnknown={})",
+                        spec.op(), id, alreadyCommitted, anyUnknown);
+                commitResolvedWriteAhead(spec, escrowAfter);
+                return true;
+            }
+            case ROLLBACK -> {
+                LOGGER.warn("Write-ahead revertido por rollback ({}): {}", spec.op(), id);
+                rollback();
+                return true;
+            }
+            case RECOVER_IN_FLIGHT -> {
+                LOGGER.warn("Carga in-flight detectada para {} ({}); creditando no escrow durável", id, spec.op());
+                try
+                {
+                    final List<PhysicalCargo> afterRecovery = inFlightRecovery.apply(spec);
+                    final List<PhysicalCargo> safeRecovered = afterRecovery == null ? List.of() : afterRecovery;
+                    final boolean recUnknown = safeRecovered.isEmpty() || safeRecovered.stream()
+                            .anyMatch(s -> !s.known() || !s.dimension().equals(currentDimension));
+                    final boolean recMatchesAfter = !recUnknown && afterExpected != null
+                            && matches(withEscrow(safeRecovered, currentDimension, escrowAfter), afterExpected);
+                    final boolean recMatchesBefore = !recUnknown && beforeExpected != null
+                            && matches(withEscrow(safeRecovered, currentDimension, spec.beforeEscrow()), beforeExpected);
+                    if (recMatchesAfter && !recMatchesBefore)
+                    {
+                        LOGGER.warn("Write-ahead concluído após recuperação in-flight: {} ({})", id, spec.op());
+                        commitResolvedWriteAhead(spec, escrowAfter);
+                        return true;
+                    }
+                    if (recMatchesBefore && !recMatchesAfter)
+                    {
+                        LOGGER.warn("Write-ahead revertido após recuperação in-flight: {} ({})", id, spec.op());
+                        rollback();
+                        return true;
+                    }
+                }
+                catch (final RuntimeException e)
+                {
+                    LOGGER.error("Falha ao recuperar carga in-flight para {}", id, e);
+                }
+                issues.add("Recuperação in-flight ainda não confirmada para " + id + " (op=" + spec.op() + ")");
+                return false;
+            }
+            case KEEP_PENDING -> {
+                issues.add("Write-ahead pendente aguardando evidência física para " + id + " (op=" + spec.op() + ")");
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private void commitResolvedWriteAhead(final WriteAheadSpec spec, final List<CargoEntry> escrowAfter)
+    {
+        commit(spec.after(), spec.afterLedger());
+        if (!spec.inFlight().isEmpty())
+        {
+            putEscrow(spec.manifestId(), escrowAfter);
+        }
     }
 
     public DeliveryManifest getManifest(final UUID id)
@@ -757,7 +798,22 @@ public final class DeliverySavedData extends SavedData
         return writeAhead == null ? "" : writeAhead.op();
     }
 
-    /** Localização física esperada para cada estado de custódia. */
+    public WriteAheadSpec getPendingWriteAhead()
+    {
+        return writeAhead;
+    }
+
+    public UUID getPendingWriteAheadManifestId()
+    {
+        return writeAhead == null ? null : writeAhead.manifestId();
+    }
+
+    /**
+     * Localização física esperada para cada estado de custódia.
+     * Posições podem ser {@code null} (contêiner não localizado/descarregado): nesse caso o
+     * snapshot esperado também tem {@code pos == null}, que {@link PhysicalCargo#matches} trata
+     * como curinga; a confiabilidade da observação é garantida pela flag {@code known} de quem observa.
+     */
     public static List<PhysicalCargo> expectedPhysical(final DeliveryManifest manifest,
                                                        final CargoLedger.LedgerRecord record,
                                                        final RoutePoint originPos, final RoutePoint destPos,
@@ -771,16 +827,18 @@ public final class DeliverySavedData extends SavedData
         return switch (record.custody())
         {
             case HELD_AT_ORIGIN, RETURNED_TO_SOURCE ->
-                    originPos == null ? null : List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE, originPos, cargo));
+                    List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE, originPos, cargo));
             case WITH_COURIER ->
                     List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.COURIER, null, cargo));
             case DELIVERED_TO_TARGET ->
                     manifest.getKind() == DeliveryKind.SEND
-                            ? (destPos == null ? null : List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.DEST_WAREHOUSE, destPos, cargo)))
-                            : (originPos == null ? null : List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE, originPos, cargo)));
+                            ? List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.DEST_WAREHOUSE, destPos, cargo))
+                            : List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE, originPos, cargo));
             case CLAIMED_AT_DESTINATION ->
-                    destPos == null ? null : List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.DEST_WAREHOUSE, destPos, cargo));
-            case RELEASED -> List.of();
+                    List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.DEST_WAREHOUSE, destPos, cargo));
+            case RELEASED ->
+                    // Carga devolvida/liberada na origem (CANCEL_WITH_STASH insere na Warehouse de origem).
+                    List.of(PhysicalCargo.of(dimension, PhysicalCargo.CargoLocation.ORIGIN_WAREHOUSE, originPos, cargo));
         };
     }
 
@@ -1139,18 +1197,6 @@ public final class DeliverySavedData extends SavedData
         return new PendingPhysicalMutation(t.getUUID(TAG_MANIFEST_ID), t.getString(TAG_OP),
                 t.getString(TAG_DIMENSION), PhysicalCargo.CargoLocation.valueOf(t.getString(TAG_LOCATION)),
                 t.contains(TAG_POS) ? readPos(t, TAG_POS) : null, cargo, t.getLong(TAG_CREATED));
-    }
-
-    private static RoutePoint posOf(final List<PhysicalCargo> snapshots, final PhysicalCargo.CargoLocation location)
-    {
-        for (final PhysicalCargo s : snapshots)
-        {
-            if (s.location() == location && s.pos() != null)
-            {
-                return s.pos();
-            }
-        }
-        return null;
     }
 
     private static int[] posArray(final RoutePoint p)

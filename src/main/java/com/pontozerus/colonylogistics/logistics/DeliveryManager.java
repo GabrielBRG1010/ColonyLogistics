@@ -68,6 +68,7 @@ public final class DeliveryManager
     private static final long STUCK_TICKS = 1200L;
     private static final long REDISPATCH_TICKS = 80L;
     private static final long WAIT_LOG_INTERVAL_TICKS = 400L;
+    private static final long WA_RETRY_INTERVAL_TICKS = 100L;
     private static final double MOVE_ANCHOR_DIST_SQR = 1.5D * 1.5D;
 
     private final ServerLevel level;
@@ -81,6 +82,7 @@ public final class DeliveryManager
     private final Map<UUID, Long> lastMoveTick = new HashMap<>();
     private final Map<UUID, Long> lastWaitLogTick = new HashMap<>();
     private final Map<UUID, UUID> lastCourierEntityUuid = new HashMap<>();
+    private long lastWaRetryTick = -WA_RETRY_INTERVAL_TICKS;
 
     private DeliveryManager(final ServerLevel level)
     {
@@ -487,15 +489,47 @@ public final class DeliveryManager
 
     public void tick()
     {
+        final long now = level.getGameTime();
+        UUID waBlockedManifestId = null;
         if (data.hasPendingWriteAhead())
         {
-            LOGGER.error("ColonyLogistics: write-ahead pendente ({}); tick suspenso até reconciliação",
-                    data.getPendingWriteAheadOp());
-            return;
+            final DeliverySavedData.WriteAheadSpec wa = data.getPendingWriteAhead();
+            waBlockedManifestId = wa.manifestId();
+            if (now < lastWaRetryTick || now - lastWaRetryTick >= WA_RETRY_INTERVAL_TICKS)
+            {
+                lastWaRetryTick = now;
+                try
+                {
+                    final boolean resolved = data.reconcilePendingWriteAhead(observeAll(), this::recoverInFlight);
+                    ledger.restore(data.getLedgerRecords());
+                    if (resolved)
+                    {
+                        clearTracking(waBlockedManifestId);
+                        LOGGER.info("ColonyLogistics: write-ahead pendente resolvido durante o tick ({}); fluxo normal retomado",
+                                wa.op());
+                        waBlockedManifestId = null;
+                    }
+                }
+                catch (final RuntimeException e)
+                {
+                    LOGGER.warn("ColonyLogistics: falha ao retentar reconciliação do write-ahead {} ({}): {}",
+                            waBlockedManifestId, wa.op(), e.toString());
+                }
+            }
+            if (data.hasPendingWriteAhead())
+            {
+                logWaitingThrottled(waBlockedManifestId, now,
+                        "ColonyLogistics: write-ahead {} ({}) aguardando evidência física; manifesto {} em espera (demais seguem normais)",
+                        data.getPendingWriteAheadOp(), waBlockedManifestId, waBlockedManifestId);
+            }
+            else
+            {
+                waBlockedManifestId = null;
+            }
         }
         for (final DeliveryManifest m : new ArrayList<>(data.getManifests()))
         {
-            if (m.isTerminal())
+            if (m.isTerminal() || (waBlockedManifestId != null && waBlockedManifestId.equals(m.getId())))
             {
                 continue;
             }
@@ -505,7 +539,18 @@ public final class DeliveryManager
             }
             catch (final RuntimeException e)
             {
-                LOGGER.error("ColonyLogistics: erro ao processar manifesto {} (estado {})", m.getId(), m.getState(), e);
+                if (data.hasPendingWriteAhead())
+                {
+                    // Outro manifesto não pode iniciar transação enquanto há WA único por dimensão pendente:
+                    // aguarda sem spam de ERROR nem stack trace a cada tick.
+                    logWaitingThrottled(m.getId(), now,
+                            "ColonyLogistics: manifesto {} aguardando liberação do write-ahead por dimensão: {}",
+                            m.getId(), e.toString());
+                }
+                else
+                {
+                    LOGGER.error("ColonyLogistics: erro ao processar manifesto {} (estado {})", m.getId(), m.getState(), e);
+                }
             }
         }
     }
@@ -516,7 +561,7 @@ public final class DeliveryManager
         final CargoLedger.LedgerRecord rec = ledger.get(m.getId());
         if (rec == null)
         {
-            LOGGER.error("Manifesto {} sem registro de ledger", m.getId());
+            recoverMissingLedger(m, now);
             return;
         }
         final IColony origin = ColonyAccess.find(level, m.getOriginColonyId());
@@ -566,6 +611,49 @@ public final class DeliveryManager
             case RETURNING -> handleReturning(m, rec, origin, dest, now);
             case DONE, CANCELLED, FAILED -> { /* terminal */ }
         }
+    }
+
+    /**
+     * Recuperação determinística de manifesto sem registro de ledger (ex.: registro movido
+     * para quarentena no load). Nunca suspende o tick nem repete ERROR a cada tick:
+     * - com escrow durável: devolve exatamente a carga do escrow à Warehouse de origem
+     *   (quando carregada) via CANCEL_WITH_STASH e encerra o manifesto;
+     * - sem escrow: nunca insere itens (evita duplicação); apenas libera o manifesto via
+     *   CANCEL_RELEASE e restaura a IA do estafeta.
+     */
+    private void recoverMissingLedger(final DeliveryManifest m, final long now)
+    {
+        final DeliveryManifest terminal = (m.getState().isBeforeFinalDelivery()
+                ? DeliveryStateMachine.cancel(m, now)
+                : DeliveryStateMachine.transition(m, DeliveryState.FAILED, now, "ledger_recovered"))
+                .toBuilder().courier(null, null).build();
+        if (data.hasEscrow(m.getId()))
+        {
+            final IColony origin = ColonyAccess.find(level, m.getOriginColonyId());
+            final WarehouseInventory originInv = origin == null ? null : new WarehouseInventory(level, origin);
+            if (originInv == null || !originInv.isLoaded())
+            {
+                restoreCourierById(m);
+                logWaitingThrottled(m.getId(), now,
+                        "ColonyLogistics: manifesto {} sem ledger com carga no escrow; aguardando Warehouse de origem carregar",
+                        m.getId());
+                return;
+            }
+            final List<CargoEntry> escrowCargo = List.copyOf(data.getEscrow(m.getId()));
+            transact(OP_CANCEL_WITH_STASH, m, CargoLedger.Custody.WITH_COURIER, terminal,
+                    CargoLedger.Custody.RELEASED, List.of(), () ->
+                    {
+                        restoreCourierById(m);
+                        releaseEscrowTo(originInv, escrowCargo);
+                    });
+            clearTracking(m.getId());
+            LOGGER.warn("ColonyLogistics: manifesto {} sem ledger recuperado com devolução do escrow à origem", m.getId());
+            return;
+        }
+        transact(OP_CANCEL_RELEASE, m, CargoLedger.Custody.RELEASED, terminal,
+                CargoLedger.Custody.RELEASED, List.of(), () -> restoreCourierById(m));
+        clearTracking(m.getId());
+        LOGGER.warn("ColonyLogistics: manifesto {} sem ledger e sem escrow encerrado por liberação lógica (sem inserção física)", m.getId());
     }
 
     private boolean completePendingIfLoaded(final DeliveryManifest m, final CargoLedger.LedgerRecord rec, final long now)
@@ -1289,6 +1377,11 @@ public final class DeliveryManager
         for (final DeliveryManifest m : data.getManifests())
         {
             result.put(m.getId(), observeFor(m, data.getLedgerRecord(m.getId())));
+        }
+        final DeliverySavedData.WriteAheadSpec wa = data.getPendingWriteAhead();
+        if (wa != null && wa.manifestId() != null && !result.containsKey(wa.manifestId()))
+        {
+            result.put(wa.manifestId(), observeFor(wa.after(), wa.afterLedger()));
         }
         return result;
     }
